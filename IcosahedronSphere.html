@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Geodesic Dome with Three.js</title>
+    <style>
+        body { margin: 0; overflow: hidden; }
+        #canvas { width: 100vw; height: 100vh; }
+    </style>
+</head>
+<body>
+    <div id="canvas"></div>
+	<script type="importmap">
+		{
+			"imports": {
+			  "three": "https://cdn.jsdelivr.net/npm/three@0.175.0/build/three.module.js",
+			  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.175.0/examples/jsm/"
+			}
+		}
+	</script>
+    <script type="module">
+		import * as THREE from "three";
+		import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+        // 四元数のクラス
+        class Quaternion {
+            constructor(w, x, y, z) {
+                this.w = w;
+                this.x = x;
+                this.y = y;
+                this.z = z;
+            }
+
+            normalize() {
+                const mag = Math.sqrt(this.w * this.w + this.x * this.x + this.y * this.y + this.z * this.z);
+                if (mag > 0) {
+                    this.w /= mag;
+                    this.x /= mag;
+                    this.y /= mag;
+                    this.z /= mag;
+                }
+                return this;
+            }
+
+            conjugate() {
+                return new Quaternion(this.w, -this.x, -this.y, -this.z);
+            }
+
+            multiply(q) {
+                return new Quaternion(
+                    this.w * q.w - this.x * q.x - this.y * q.y - this.z * q.z,
+                    this.w * q.x + this.x * q.w + this.y * q.z - this.z * q.y,
+                    this.w * q.y - this.x * q.z + this.y * q.w + this.z * q.x,
+                    this.w * q.z + this.x * q.y - this.y * q.x + this.z * q.w
+                );
+            }
+
+            rotateVector(v) {
+                const qv = new Quaternion(0, v[0], v[1], v[2]);
+                const qConj = this.conjugate();
+                const qResult = this.multiply(qv).multiply(qConj);
+                return [qResult.x, qResult.y, qResult.z];
+            }
+
+            static slerp(q1, q2, t) {
+                let cosTheta = q1.w * q2.w + q1.x * q2.x + q1.y * q2.y + q1.z * q2.z;
+                if (cosTheta < 0) {
+                    q2 = new Quaternion(-q2.w, -q2.x, -q2.y, -q2.z);
+                    cosTheta = -cosTheta;
+                }
+                if (cosTheta > 0.9995) {
+                    return new Quaternion(
+                        q1.w + t * (q2.w - q1.w),
+                        q1.x + t * (q2.x - q1.x),
+                        q1.y + t * (q2.y - q1.y),
+                        q1.z + t * (q2.z - q1.z)
+                    ).normalize();
+                }
+                const theta = Math.acos(cosTheta);
+                const sinTheta = Math.sin(theta);
+                const w1 = Math.sin((1 - t) * theta) / sinTheta;
+                const w2 = Math.sin(t * theta) / sinTheta;
+                return new Quaternion(
+                    w1 * q1.w + w2 * q2.w,
+                    w1 * q1.x + w2 * q2.x,
+                    w1 * q1.y + w2 * q2.y,
+                    w1 * q1.z + w2 * q2.z
+                ).normalize();
+            }
+
+            static fromVector(v1, v2) {
+                const axis = [
+                    v1[1] * v2[2] - v1[2] * v2[1],
+                    v1[2] * v2[0] - v1[0] * v2[2],
+                    v1[0] * v2[1] - v1[1] * v2[0]
+                ];
+                const dot = v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2];
+                const mag1 = Math.sqrt(v1[0]**2 + v1[1]**2 + v1[2]**2);
+                const mag2 = Math.sqrt(v2[0]**2 + v2[1]**2 + v2[2]**2);
+                const angle = Math.acos(dot / (mag1 * mag2));
+                const sinHalfAngle = Math.sin(angle / 2);
+                const magAxis = Math.sqrt(axis[0]**2 + axis[1]**2 + axis[2]**2);
+                if (magAxis < 1e-6) return new Quaternion(1, 0, 0, 0);
+                return new Quaternion(
+                    Math.cos(angle / 2),
+                    axis[0] / magAxis * sinHalfAngle,
+                    axis[1] / magAxis * sinHalfAngle,
+                    axis[2] / magAxis * sinHalfAngle
+                ).normalize();
+            }
+        }
+
+        // 正二十面体の頂点と面の定義
+        const phi = (1 + Math.sqrt(5)) / 2; // 黄金比
+        const icosahedronVertices = [
+            [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+            [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+            [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1]
+        ].map(v => v.map(c => c / Math.sqrt(1 + phi * phi))); // 球面に正規化
+
+        const icosahedronFaces = [
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]
+        ];
+
+        // ジオデシックドームのための細分化
+        function subdivideIcosahedron(vertices, faces, frequency) {
+            let newVertices = [...vertices];
+            let newFaces = faces;
+
+            for (let f = 0; f < frequency; f++) {
+                const tempVertices = [...newVertices];
+                const tempFaces = [];
+                const edgeMap = new Map();
+
+                function getMidpoint(v1, v2) {
+                    const key = v1 < v2 ? `${v1}-${v2}` : `${v2}-${v1}`;
+                    if (!edgeMap.has(key)) {
+                        const p1 = tempVertices[v1];
+                        const p2 = tempVertices[v2];
+                        const q = Quaternion.fromVector(p1, p2);
+                        const mid = Quaternion.slerp(new Quaternion(1, 0, 0, 0), q, 0.5).rotateVector(p1);
+                        const mag = Math.sqrt(mid[0]**2 + mid[1]**2 + mid[2]**2);
+                        const normalizedMid = mid.map(c => c / mag);
+                        const index = newVertices.length;
+                        newVertices.push(normalizedMid);
+                        edgeMap.set(key, index);
+                    }
+                    return edgeMap.get(key);
+                }
+
+                for (const face of newFaces) {
+                    const [a, b, c] = face;
+                    const ab = getMidpoint(a, b);
+                    const bc = getMidpoint(b, c);
+                    const ca = getMidpoint(c, a);
+                    tempFaces.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]);
+                }
+                newFaces = tempFaces;
+            }
+            return { vertices: newVertices, faces: newFaces };
+        }
+
+        // Three.jsの初期化と描画
+		function initThreeJS() {
+			// 細分化レベル
+			const detailLevel = 4;
+			
+			// シーンのセットアップ
+			const scene = new THREE.Scene();
+			const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+			const renderer = new THREE.WebGLRenderer();
+			renderer.setSize(window.innerWidth, window.innerHeight);
+			document.getElementById('canvas').appendChild(renderer.domElement);
+
+			// ジオデシックドームの頂点と面を生成（例として仮定）
+			const { vertices, faces } = subdivideIcosahedron(icosahedronVertices, icosahedronFaces, detailLevel);
+
+			// メッシュをまとめるグループ
+			const group = new THREE.Group();
+
+			// 各面を個別のメッシュとして作成
+			faces.forEach((face, index) => {
+				// 面のジオメトリを作成
+				const faceGeometry = new THREE.BufferGeometry();
+				const faceVertices = face.map(i => vertices[i]).flat();
+				faceGeometry.setAttribute('position', new THREE.Float32BufferAttribute(faceVertices, 3));
+				faceGeometry.setIndex([0, 1, 2]);
+
+				// インデックスに基づいて色を選択
+				const [a, b, c] = face;
+				const min = Math.min(a, b, c);
+				let color = 0x777777;
+				if (min < 12){
+					color = 0xff0000;
+				} else if (min < 42) {
+					color = 0x00ff00;
+				} else if (min < 162) {
+					color = 0x0000ff;
+				} else {
+					color = 0x999999;
+				}
+                const material = new THREE.MeshBasicMaterial({
+                    color: color,
+                    side: THREE.FrontSide,
+                    transparent: true,
+                    opacity: 1.0
+                });
+
+				// メッシュを作成してグループに追加
+				const mesh = new THREE.Mesh(faceGeometry, material);
+				group.add(mesh);
+			});
+
+            // 全体のワイヤーフレームを黄色で描画
+            const geometry = new THREE.BufferGeometry();
+            const positions = [];
+			const lineFloating = 1.001; //線をくっきりさせるために面から少し離す
+            vertices.forEach(v => positions.push(...[v[0] * lineFloating, v[1] * lineFloating, v[2] * lineFloating]));
+            geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+            geometry.setIndex(faces.flat());
+            const wireframeGeometry = new THREE.WireframeGeometry(geometry);
+            const wireframeMaterial = new THREE.LineBasicMaterial({ color: 0xffff00 }); // 黄色
+            const wireframe = new THREE.LineSegments(wireframeGeometry, wireframeMaterial);
+            group.add(wireframe);
+
+			// シーンにグループを追加
+			scene.add(group);
+
+			// カメラの位置を設定
+			camera.position.z = 2;
+			const controls = new OrbitControls(camera, document.body);
+
+			// アニメーションループ
+			function animate() {
+				requestAnimationFrame(animate);
+				//group.rotation.x += 0.001; // 回転アニメーション
+				//group.rotation.y += 0.001;
+				renderer.render(scene, camera);
+			}
+			animate();
+
+			// ウィンドウリサイズ対応
+			window.addEventListener('resize', () => {
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+				renderer.setSize(window.innerWidth, window.innerHeight);
+			});
+		}
+
+        // ページ読み込み時に実行
+        window.onload = initThreeJS;
+    </script>
+</body>
+</html>
